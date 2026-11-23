@@ -163,6 +163,25 @@ ring group or queue, and have the dialler send confirmed calls to that number
 over SIP. The queue picks the agent; the dialler never chooses one and never
 reserves one.
 
+**The dialler's IP must be trusted, or the call never reaches the route.**
+ShadowPBX decides what an INVITE is by its source IP: trusted trunk sources are
+matched against inbound routes, everything else takes the external-SIP path,
+which can only ring an extension — never a ring group or queue. A call from an
+untrusted host is rejected with hangup cause 1, *unallocated number*, which
+reads like a wrong DID and sends you looking in the wrong place.
+
+So add the dialler's public IP on the PBX:
+
+```bash
+# /opt/shadowpbx/.env — comma-separated, CIDR blocks allowed
+TRUNK_TRUSTED_IPS=203.0.113.10
+systemctl restart shadowpbx
+grep -i "trusted IPs" /var/log/shadowpbx/shadowpbx.log | tail -1
+```
+
+The From header plays no part in this decision — anyone can claim a domain, so
+only the packet's real source counts.
+
 Keeping those two concerns apart is deliberate: the dialler needs no knowledge
 of your agents, and changing queue strategy or membership on the PBX requires no
 change on the dialler.
