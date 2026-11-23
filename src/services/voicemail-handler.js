@@ -175,7 +175,10 @@ class VoicemailHandler {
     const messageId = uuidv4();
     const extVmDir = path.join(VM_DIR, targetExt);
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const recordingPath = path.join(extVmDir, `${timestamp}_${callerID}.wav`);
+    // The caller ID is the From header -- whatever the caller says it is.
+    // Unsanitised, a "../" in it wrote the recording outside the mailbox.
+    const safeCaller = String(callerID || 'unknown').replace(/[^A-Za-z0-9+_-]/g, '_').slice(0, 40);
+    const recordingPath = path.join(extVmDir, `${timestamp}_${safeCaller}.wav`);
 
     let recordingStarted = false;
     let recordingTimeout = null;
@@ -226,14 +229,33 @@ class VoicemailHandler {
                 const tmpDir = path.join(recDir, 'tmp');
                 if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
 
-                const baseName = pcapFiles[0].replace('.pcap', '');
+                // Temp names come from a hash, not the call-id, so nothing
+                // caller-chosen ends up in a path either.
+                const baseName = require('crypto').createHash('sha1')
+                  .update(pcapFiles[0]).digest('hex').slice(0, 16);
                 const rawPath = path.join(tmpDir, `vm_${baseName}.raw`);
                 const tmpWav = path.join(tmpDir, `vm_${baseName}.wav`);
 
-                execSync(`tshark -n -r "${pcapPath}" -o rtp.heuristic_rtp:TRUE -Y rtp -T fields -e rtp.payload 2>/dev/null | tr -d '\\n' | xxd -r -p > "${rawPath}"`, { timeout: 30000 });
+                // No shell anywhere in this conversion.
+                //
+                // The pcap's name is the call-id RTPEngine was given, which for
+                // voicemail is the SIP Call-ID -- chosen by whoever sent the
+                // INVITE, and SIP allows backticks in it. Interpolated into a
+                // shell string, even inside double quotes, that is a command
+                // run by an unauthenticated caller who only had to leave a
+                // voicemail. tshark and sox now take their arguments as an
+                // array, and the hex-to-binary step that used `tr | xxd` is
+                // done here in Node.
+                const { execFileSync } = require('child_process');
+                const hex = execFileSync('tshark', ['-n', '-r', pcapPath,
+                  '-o', 'rtp.heuristic_rtp:TRUE', '-Y', 'rtp', '-T', 'fields', '-e', 'rtp.payload'],
+                  { timeout: 30000, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+                  .toString().replace(/[^0-9a-fA-F]/g, '');
+                fs.writeFileSync(rawPath, Buffer.from(hex, 'hex'));
 
                 if (fs.existsSync(rawPath) && fs.statSync(rawPath).size > 0) {
-                  execSync(`sox -t raw -r 8000 -e mu-law -b 8 -c 1 "${rawPath}" "${tmpWav}" 2>/dev/null`, { timeout: 30000 });
+                  execFileSync('sox', ['-t', 'raw', '-r', '8000', '-e', 'mu-law', '-b', '8', '-c', '1',
+                    rawPath, tmpWav], { timeout: 30000, stdio: 'ignore' });
 
                   if (fs.existsSync(tmpWav)) {
                     fs.copyFileSync(tmpWav, recordingPath);

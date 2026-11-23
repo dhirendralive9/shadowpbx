@@ -30,6 +30,23 @@ const PCAP_DIR = path.join(SPOOL_DIR, 'pcaps');
 const META_DIR = path.join(SPOOL_DIR, 'metadata');
 const WAV_DIR = path.join(RECORDINGS_DIR, 'wav');
 const TMP_DIR = path.join(RECORDINGS_DIR, 'tmp');
+const crypto = require('crypto');
+
+/**
+ * Characters a pcap filename may contain before it is allowed near a shell.
+ *
+ * Conversion runs a bash script with the file paths interpolated into it.
+ * The outer `bash -c '...'` quoting is sound, but INSIDE the script the paths
+ * sit in double quotes, and bash still evaluates $(...) and backticks there.
+ * RTPEngine names a pcap after the call-id, a call-id can come from whoever
+ * sends the INVITE, and SIP's call-id grammar permits backticks. So a hostile
+ * call-id was a command the recorder would run.
+ *
+ * A name outside this set is never interpolated: the pcap is reached through
+ * a symlink with a hash-derived name, and the result is moved into place from
+ * Node, where no shell is involved.
+ */
+const SHELL_SAFE = /^[A-Za-z0-9._@:+=-]+$/;
 const MONGODB_URI = process.env.MONGODB_URI;
 const LOG_LEVEL = process.env.RECORDER_LOG_LEVEL || process.env.LOG_LEVEL || 'info';
 const TIMEOUT_CAP = 900000; // 15 minute cap
@@ -173,13 +190,33 @@ function convertPcap(pcapFileName) {
     const fileSizeMB = (fs.statSync(pcapPath).size / (1024 * 1024)).toFixed(1);
     const timeoutMs = getTimeout(pcapPath);
 
+    // Everything the script interpolates comes from these three, never from
+    // the raw filename. See SHELL_SAFE.
+    let shPcap = pcapPath, shBase = baseName, shWav = wavPath, viaLink = false;
+    if (!SHELL_SAFE.test(pcapFileName)) {
+      const h = crypto.createHash('sha1').update(pcapFileName).digest('hex').slice(0, 16);
+      shBase = `sp-${h}`;
+      shPcap = path.join(TMP_DIR, `${shBase}.pcap`);
+      shWav = path.join(TMP_DIR, `${shBase}.wav`);
+      try { fs.mkdirSync(TMP_DIR, { recursive: true }); } catch (e) {}
+      try { fs.unlinkSync(shPcap); } catch (e) {}
+      try {
+        fs.symlinkSync(pcapPath, shPcap);
+        viaLink = true;
+      } catch (e) {
+        log('warn', `Refusing to convert ${JSON.stringify(pcapFileName)}: unsafe name and no symlink (${e.message})`);
+        return resolve(null);
+      }
+      log('warn', `Pcap name has shell metacharacters; converting via ${shBase}: ${JSON.stringify(pcapFileName)}`);
+    }
+
     log('info', `Converting: ${pcapFileName} (${fileSizeMB}MB, timeout=${Math.round(timeoutMs / 1000)}s)`);
 
-    const raw1 = path.join(TMP_DIR, `${baseName}_1.raw`);
-    const raw2 = path.join(TMP_DIR, `${baseName}_2.raw`);
-    const wav1 = path.join(TMP_DIR, `${baseName}_1.wav`);
-    const wav2 = path.join(TMP_DIR, `${baseName}_2.wav`);
-    const rawPath = path.join(TMP_DIR, `${baseName}.raw`);
+    const raw1 = path.join(TMP_DIR, `${shBase}_1.raw`);
+    const raw2 = path.join(TMP_DIR, `${shBase}_2.raw`);
+    const wav1 = path.join(TMP_DIR, `${shBase}_1.wav`);
+    const wav2 = path.join(TMP_DIR, `${shBase}_2.wav`);
+    const rawPath = path.join(TMP_DIR, `${shBase}.raw`);
 
     // Ordering: RTP sequence numbers are 16-bit and wrap at 65535 — with 20 ms
     // packets that is ~21.8 minutes, after which a numeric sort on rtp.seq
@@ -194,7 +231,7 @@ function convertPcap(pcapFileName) {
     const script = `
       law_for() {  # $1 = ssrc filter (or empty for all)
         local FILT="$1"
-        local PT=$(tshark -n -r "${pcapPath}" -o rtp.heuristic_rtp:TRUE -Y "rtp\${FILT:+ && \$FILT}" -T fields -e rtp.p_type 2>/dev/null | grep -E '^[0-9]+$' | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
+        local PT=$(tshark -n -r "${shPcap}" -o rtp.heuristic_rtp:TRUE -Y "rtp\${FILT:+ && \$FILT}" -T fields -e rtp.p_type 2>/dev/null | grep -E '^[0-9]+$' | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
         # Only G.711 (PT 0 = mu-law, PT 8 = A-law) can be decoded here. Anything
         # else (G.729 = 18, G.722 = 9, Opus = dynamic) would be written out as
         # G.711 and play back as loud static, which looks like a broken call
@@ -204,10 +241,10 @@ function convertPcap(pcapFileName) {
         else echo "UNSUPPORTED:$PT"; fi
       }
       extract() {  # $1 = ssrc filter, $2 = out.raw
-        tshark -n -r "${pcapPath}" -o rtp.heuristic_rtp:TRUE -Y "rtp\${1:+ && $1}" -T fields -e rtp.timestamp -e rtp.payload 2>/dev/null \\
+        tshark -n -r "${shPcap}" -o rtp.heuristic_rtp:TRUE -Y "rtp\${1:+ && $1}" -T fields -e rtp.timestamp -e rtp.payload 2>/dev/null \\
           | sort -n -k1 | awk '{print $2}' | tr -d '\\n' | xxd -r -p > "$2"
       }
-      SSRCS=$(tshark -n -r "${pcapPath}" -o rtp.heuristic_rtp:TRUE -Y rtp -T fields -e rtp.ssrc 2>/dev/null | sort | uniq -c | sort -rn | awk '{print $2}')
+      SSRCS=$(tshark -n -r "${shPcap}" -o rtp.heuristic_rtp:TRUE -Y rtp -T fields -e rtp.ssrc 2>/dev/null | sort | uniq -c | sort -rn | awk '{print $2}')
       SSRC_COUNT=$(echo "$SSRCS" | grep -c .)
       if [ "$SSRC_COUNT" -ge 2 ]; then
         SSRC1=$(echo "$SSRCS" | head -1)
@@ -221,7 +258,7 @@ function convertPcap(pcapFileName) {
         extract "rtp.ssrc==$SSRC2" "${raw2}"
         sox -t raw -r 8000 -e "$LAW1" -b 8 -c 1 "${raw1}" "${wav1}" 2>/dev/null
         sox -t raw -r 8000 -e "$LAW2" -b 8 -c 1 "${raw2}" "${wav2}" 2>/dev/null
-        sox -M "${wav1}" "${wav2}" "${wavPath}" 2>/dev/null
+        sox -M "${wav1}" "${wav2}" "${shWav}" 2>/dev/null
         rm -f "${raw1}" "${raw2}" "${wav1}" "${wav2}"
       else
         LAW=$(law_for "")
@@ -230,7 +267,7 @@ function convertPcap(pcapFileName) {
         esac
         extract "" "${rawPath}"
         if [ -s "${rawPath}" ]; then
-          sox -t raw -r 8000 -e "$LAW" -b 8 -c 1 "${rawPath}" "${wavPath}" 2>/dev/null
+          sox -t raw -r 8000 -e "$LAW" -b 8 -c 1 "${rawPath}" "${shWav}" 2>/dev/null
         fi
         rm -f "${rawPath}"
       fi
@@ -249,6 +286,14 @@ function convertPcap(pcapFileName) {
         return resolve(null);
       }
 
+      if (viaLink) {
+        try { fs.unlinkSync(shPcap); } catch (e) {}
+        if (fs.existsSync(shWav)) {
+          // Rename can fail across filesystems; copy-then-delete always works.
+          try { fs.renameSync(shWav, wavPath); }
+          catch (e) { fs.copyFileSync(shWav, wavPath); try { fs.unlinkSync(shWav); } catch (x) {} }
+        }
+      }
       if (fs.existsSync(wavPath)) {
         const size = fs.statSync(wavPath).size;
         log('info', `Converted: ${wavPath} (${(size / 1024).toFixed(1)}KB)`);
