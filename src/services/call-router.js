@@ -66,6 +66,21 @@ class CallRouter {
       }
     }
 
+    // Try WITH a leading 1 (NANP). extractDID() already normalizes incoming
+    // +1 numbers to 10 digits, so a route stored in the 11-digit form
+    // (e.g. 14582541519 or a 1800/1888 toll-free) would otherwise never match.
+    // This makes US DIDs work whichever way the admin typed them.
+    if (did && did.length === 10) {
+      route = await InboundRoute.findOne({
+        did: '1' + did,
+        enabled: true
+      });
+      if (route) {
+        logger.info(`Inbound route matched (added 1): ${did} -> ${route.destination.type}:${route.destination.target}`);
+        return route;
+      }
+    }
+
     // Try catch-all (empty DID)
     route = await InboundRoute.findOne({
       $or: [{ did: '' }, { did: { $exists: false } }, { did: null }],
