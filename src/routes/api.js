@@ -1066,6 +1066,18 @@ function createApiRouter(registrar, callHandler, trunkManager, transferHandler, 
       }
       if (req.query.status) filter.status = req.query.status;
       if (req.query.direction) filter.direction = req.query.direction;
+
+      // Filter by inbound route (DID). CDRs store the DID as extractDID()
+      // normalized it (leading 1 stripped for NANP numbers), while an inbound
+      // route may be configured in the 11-digit form. Match every equivalent
+      // spelling so the filter can never silently return nothing.
+      if (req.query.did) {
+        const dRaw = String(req.query.did).replace(/\D/g, '');
+        if (dRaw) {
+          const variants = [...new Set([dRaw, '1' + dRaw, dRaw.replace(/^1/, '')])];
+          filter.didNumber = { $in: variants };
+        }
+      }
       if (req.query.from) filter.startTime = { $gte: new Date(req.query.from) };
       if (req.query.to) { filter.startTime = filter.startTime || {}; filter.startTime.$lte = new Date(req.query.to); }
 

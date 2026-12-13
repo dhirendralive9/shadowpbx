@@ -24,6 +24,9 @@
     <option value="internal">Internal</option>
     <option value="web-inbound">Web</option>
   </select>
+  <select class="form-select" style="max-width:190px" id="filter-did">
+    <option value="">All inbound routes</option>
+  </select>
   <button class="btn btn-primary btn-sm" onclick="page=1;loadCDR()">Search</button>
 </div>
 
@@ -201,6 +204,8 @@ async function loadCDR() {
   if (q) url += '&search=' + encodeURIComponent(q);
   if (st) url += '&status=' + st;
   if (dir) url += '&direction=' + dir;
+  var didSel = document.getElementById('filter-did');
+  if (didSel && didSel.value) url += '&did=' + encodeURIComponent(didSel.value);
   // Send timezone-aware ISO timestamps
   if (dateFrom) {
     var parts = dateFrom.split('-');
@@ -288,6 +293,8 @@ async function exportCSV() {
     if (search) url += '&search=' + encodeURIComponent(search);
     if (status) url += '&status=' + status;
     if (dir) url += '&direction=' + dir;
+    var didSelX = document.getElementById('filter-did');
+    if (didSelX && didSelX.value) url += '&did=' + encodeURIComponent(didSelX.value);
     if (dateFrom) url += '&from=' + dateFrom;
     if (dateTo) url += '&to=' + dateTo;
 
@@ -298,13 +305,14 @@ async function exportCSV() {
     }
 
     var allRecords = d.cdrs;
-    var csv = 'Call ID,Direction,From,To,DID,Source IP,Device (User-Agent),Duration (s),Talk Time (s),Status,Disposition,Trunk,Recorded,Hangup By,Hangup Cause,Start Time\n';
+    var csv = 'Call ID,Direction,From,To,DID,Inbound Route,Source IP,Device (User-Agent),Duration (s),Talk Time (s),Status,Disposition,Trunk,Recorded,Hangup By,Hangup Cause,Start Time\n';
     allRecords.forEach(function(c) {
       csv += '"' + (c.callId || '') + '",' +
         '"' + (c.direction || '') + '",' +
         '"' + (c.from || '') + '",' +
         '"' + (c.to || '') + '",' +
         '"' + (c.didNumber || '') + '",' +
+        '"' + routeNameFor(c.didNumber) + '",' +
         '"' + (c.fromIp || '') + '",' +
         '"' + (c.userAgent || '').replace(/"/g, "''") + '",' +
         (c.duration || 0) + ',' +
@@ -516,6 +524,42 @@ function closeNotes() {
 function prevPage() { page--; loadCDR(); }
 function nextPage() { page++; loadCDR(); }
 document.getElementById('search').addEventListener('keypress', function(e) { if (e.key === 'Enter') { page = 1; loadCDR(); } });
+
+// ---- Inbound route filter + CSV route-name column ----
+// A CDR stores the DID as the PBX normalized it (leading 1 stripped for NANP),
+// while a route may be configured in the 11-digit form, so match both ways.
+var routeNameByDid = {};
+function didVariants(d) {
+  var x = String(d || '').replace(/\D/g, '');
+  if (!x) return [];
+  var out = [x];
+  if (out.indexOf('1' + x) < 0) out.push('1' + x);
+  var stripped = x.replace(/^1/, '');
+  if (out.indexOf(stripped) < 0) out.push(stripped);
+  return out;
+}
+function routeNameFor(did) {
+  var v = didVariants(did);
+  for (var i = 0; i < v.length; i++) if (routeNameByDid[v[i]]) return routeNameByDid[v[i]];
+  return '';
+}
+async function loadInboundRouteFilter() {
+  try {
+    var d = await (await fetch(API + '/inbound-routes', { headers: H })).json();
+    if (!d.success || !d.routes) return;
+    var sel = document.getElementById('filter-did');
+    var opts = '';
+    d.routes.forEach(function (r) {
+      var did = String(r.did || '').trim();
+      if (!did) return;
+      var label = r.name || did;
+      routeNameByDid[did.replace(/\D/g, '')] = label;
+      opts += '<option value="' + esc(did) + '">' + esc(label + ' (' + did + ')') + '</option>';
+    });
+    if (sel && opts) sel.innerHTML = '<option value="">All inbound routes</option>' + opts;
+  } catch (e) { /* leave the filter on "All" if routes can't be loaded */ }
+}
+loadInboundRouteFilter();
 document.getElementById('nm-new-note').addEventListener('keypress', function(e) { if (e.key === 'Enter') addNote(); });
 
 // ─── Block number ───
